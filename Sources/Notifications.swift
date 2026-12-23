@@ -16,6 +16,16 @@ enum NotificationManager {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: t))
     }
 
+    // لما الرفع يفشل والتطبيق مش مفتوح قدامه
+    static func uploadFailed(count: Int, device: String) {
+        let c = UNMutableNotificationContent()
+        c.title = "الرفع مكملش ⚠️"
+        c.body = "\(count) ملف مش اتبعت لـ \(device). افتح التطبيق وجرّب تاني."
+        c.sound = .default
+        let t = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: t))
+    }
+
     // تاريخ انتهاء صلاحية التطبيق (مأخوذ من شهادة التوقيع اللي Sideloadly حطها)
     static func provisionExpiry() -> Date? {
         guard let p = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
@@ -51,13 +61,35 @@ enum NotificationManager {
     }
 }
 
-// متابعة الرفع: بيمنع قفل الشاشة وقت الرفع، وبيبعت إشعار لما يخلص لو التطبيق في الخلفية
-final class UploadMonitor {
+// متابعة الرفع: بيمنع قفل الشاشة وقت الرفع، بيقول للمستخدم يسيب التطبيق مفتوح،
+// وبيبان لما الرفع يفشل أو يتقطع بدل ما يفضل ساكت
+final class UploadMonitor: ObservableObject {
     static let shared = UploadMonitor()
-    private var bg: UIBackgroundTaskIdentifier = .invalid
 
+    enum State: Equatable {
+        case idle
+        case running
+        case failed(Int)
+        case interrupted
+    }
+
+    @Published private(set) var state: State = .idle
+
+    private static let pendingKey = "upload_unfinished"
+    private var bg: UIBackgroundTaskIdentifier = .invalid
+    private var leftApp = false
+
+    var isRunning: Bool {
+        if case .running = state { return true }
+        return false
+    }
+
+    // الرفع بدأ: علّم إن فيه رفع مفتوح (لو التطبيق اتقفل في النص هنعرف بعدين)
     func begin() {
         DispatchQueue.main.async {
+            self.state = .running
+            self.leftApp = false
+            UserDefaults.standard.set(true, forKey: UploadMonitor.pendingKey)
             UIApplication.shared.isIdleTimerDisabled = true
             if self.bg == .invalid {
                 self.bg = UIApplication.shared.beginBackgroundTask(withName: "upload") { [weak self] in self?.endBG() }
@@ -65,10 +97,21 @@ final class UploadMonitor {
         }
     }
 
-    func end(count: Int, device: String) {
+    // الرفع خلص: count نجح، failed فشل
+    func end(count: Int, failed: Int, device: String) {
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = false
-            self.endBG()
+            self.stopKeepAwake()
+            UserDefaults.standard.removeObject(forKey: UploadMonitor.pendingKey)
+            if failed > 0 {
+                self.state = .failed(failed)
+                if UIApplication.shared.applicationState == .active {
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
+                } else {
+                    NotificationManager.uploadFailed(count: failed, device: device)
+                }
+                return
+            }
+            self.state = .idle
             guard count > 0 else { return }
             if UIApplication.shared.applicationState == .active {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -78,11 +121,44 @@ final class UploadMonitor {
         }
     }
 
+    func appMovedToBackground() {
+        if isRunning { leftApp = true }
+    }
+
+    // رجع للتطبيق: لو الرفع لسه مخلصش بعد 3 ثواني يبقى اتقطع
+    func appReturnedToForeground() {
+        guard leftApp else { return }
+        leftApp = false
+        guard isRunning else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            guard self.isRunning else { return }
+            self.stopKeepAwake()
+            UserDefaults.standard.removeObject(forKey: UploadMonitor.pendingKey)
+            self.state = .interrupted
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+    }
+
+    func clear() { state = .idle }
+
     func reset() {
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = false
-            self.endBG()
+            self.stopKeepAwake()
+            UserDefaults.standard.removeObject(forKey: UploadMonitor.pendingKey)
+            self.state = .idle
         }
+    }
+
+    // اتقفل التطبيق وهو بيرفع؟ (بنقراها وقت الفتح)
+    static func takeUnfinishedFlag() -> Bool {
+        let had = UserDefaults.standard.bool(forKey: pendingKey)
+        if had { UserDefaults.standard.removeObject(forKey: pendingKey) }
+        return had
+    }
+
+    private func stopKeepAwake() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        endBG()
     }
 
     private func endBG() {

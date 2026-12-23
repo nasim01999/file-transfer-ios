@@ -22,12 +22,23 @@ targets:
       properties:
         CFBundleDisplayName: نقل ملفات
         UILaunchScreen: {}
-        UIUserInterfaceStyle: Dark
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # عشان التطبيق يبان في شير شيت أي تطبيق كـ "Copy to نقل ملفات"
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: ملف
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.item
+              - public.data
+              - public.content
+              - public.image
+              - public.movie
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: عشان التطبيق يوصل لكمبيوترك على نفس الشبكة
         NSCameraUsageDescription: لتصوير الصور والفيديو وسكان الكيو آر
         NSMicrophoneUsageDescription: لتسجيل الصوت مع الفيديو
