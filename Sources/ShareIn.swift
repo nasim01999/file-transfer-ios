@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - الملف اللي جاي من الشير شيت
 
@@ -69,18 +70,87 @@ enum IncomingInbox {
 
 // MARK: - وصول الملف للتطبيق
 
+// بنحوّل اللي بيتسحب أو بيتشارك (ملفات أو بيانات من تطبيق تاني) لملفات جوه التطبيق.
+// السحب والإفلات بيوصل من شاشتين: قايمة الأجهزة وصفحة الجهاز، فالمساعدة هنا.
+func collectDropFiles(_ providers: [NSItemProvider], _ done: @escaping ([IncomingFile]) -> Void) {
+    guard !providers.isEmpty else {
+        done([])
+        return
+    }
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var taken: [IncomingFile] = []
+
+    for p in providers {
+        group.enter()
+        // بناخد نسخة جوه التطبيق على طول: رابط السحب بيبقى صالح لحظتها بس
+        let finish: (URL?) -> Void = { url in
+            if let url = url, let f = IncomingInbox.take(url) {
+                lock.lock()
+                taken.append(f)
+                lock.unlock()
+            }
+            group.leave()
+        }
+        if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) {
+                    finish(u)
+                } else if let u = item as? URL {
+                    finish(u)
+                } else if let s = item as? String, let u = URL(string: s) {
+                    finish(u)
+                } else {
+                    finish(nil)
+                }
+            }
+        } else {
+            // صور ومقاطع من تطبيقات تانية بتيجي كبيانات مش كملف
+            p.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { url, _ in
+                finish(url)
+            }
+        }
+    }
+
+    group.notify(queue: .main) { done(taken) }
+}
+
 // iOS بتسلّم الملف في مكانين (onOpenURL والـAppDelegate)، فبنمرّره من مكان واحد
 // وبنمنع التكرار، وبنحتفظ باللي جه قبل ما الشاشة تجهز
 extension Notification.Name {
     static let ftIncoming = Notification.Name("ftIncoming")
 }
 
+// iOS بتسلّم الملفات ملف ملف. بنلمّهم في دفعة واحدة قصيرة (نص ثانية)
+// عشان لو شارك ٣ ملفات تطلع شاشة اختيار الجهاز مرة واحدة، مش ٣ مرات.
 enum IncomingRouter {
     private static var pending: URL?
+    private static var batch: [URL] = []
+    private static var timer: Timer?
+    private static var lastURL = ""
+    private static var lastAt = Date.distantPast
 
     static func dispatch(_ url: URL) {
         pending = url
-        NotificationCenter.default.post(name: .ftIncoming, object: url)
+        // نفس الملف بيوصل من onOpenURL ومن الـAppDelegate: بنعمل مرة واحدة بس
+        let s = url.absoluteString
+        if s == lastURL, Date().timeIntervalSince(lastAt) < 3 { return }
+        lastURL = s
+        lastAt = Date()
+
+        if !batch.contains(where: { $0.absoluteString == s }) { batch.append(url) }
+        timer?.invalidate()
+        let t = Timer(timeInterval: 0.45, repeats: false) { _ in flush() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private static func flush() {
+        let all = batch
+        batch = []
+        timer = nil
+        guard !all.isEmpty else { return }
+        NotificationCenter.default.post(name: .ftIncoming, object: all)
     }
 
     static func takePending() -> URL? {
@@ -91,10 +161,23 @@ enum IncomingRouter {
 }
 
 final class IncomingAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any] = [:]) -> Bool {
+        ArrivalWatcher.shared.registerBackgroundTask()
+        return true
+    }
+
     func application(_ application: UIApplication, open url: URL,
                      options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         IncomingRouter.dispatch(url)
         return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        ArrivalWatcher.shared.didEnterBackground()
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        ArrivalWatcher.shared.willEnterForeground()
     }
 }
 
@@ -140,8 +223,14 @@ final class NativeUploader: ObservableObject {
     var isRunning: Bool { sending != nil }
 
     func enqueue(_ file: IncomingFile, _ device: Device) {
+        enqueue([file], device)
+    }
+
+    // كذا ملف مرة واحدة: بيروحوا ورا بعض لنفس الجهاز
+    func enqueue(_ files: [IncomingFile], _ device: Device) {
+        guard !files.isEmpty else { return }
         DispatchQueue.main.async {
-            self.queue.append((file, device))
+            for f in files { self.queue.append((f, device)) }
             self.queued = self.queue.count
             self.pump()
         }
@@ -170,7 +259,7 @@ final class NativeUploader: ObservableObject {
             do {
                 _ = try await self.upload(file, device)
                 DispatchQueue.main.async {
-                    UploadMonitor.shared.end(count: 1, failed: 0, device: device.name)
+                    UploadMonitor.shared.end(count: 1, failed: 0, device: device.name, more: !self.queue.isEmpty)
                     // خلص: نشيل النسخة المؤقتة
                     try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent())
                     self.finish()
@@ -178,7 +267,7 @@ final class NativeUploader: ObservableObject {
             } catch {
                 let msg = (error as? UploadError)?.text ?? "الرفع مكملش"
                 DispatchQueue.main.async {
-                    UploadMonitor.shared.end(count: 1, failed: 1, device: device.name)
+                    UploadMonitor.shared.end(count: 1, failed: 1, device: device.name, more: !self.queue.isEmpty)
                     self.failure = Failure(file: file, device: device, message: msg)
                     self.finish()
                 }
@@ -336,7 +425,7 @@ final class NativeUploader: ObservableObject {
 // MARK: - شيت اختيار الجهاز
 
 struct SendSheet: View {
-    let file: IncomingFile
+    let files: [IncomingFile]
     let onScan: () -> Void
     let onCancel: () -> Void
     @EnvironmentObject var store: DeviceStore
@@ -350,10 +439,11 @@ struct SendSheet: View {
                 Text("ابعت الملف فين؟").font(.title3).bold().foregroundColor(Theme.txt)
 
                 HStack(spacing: 10) {
-                    Image(systemName: "doc.fill").font(.system(size: 18)).foregroundColor(Theme.accent)
+                    Image(systemName: files.count > 1 ? "doc.on.doc.fill" : "doc.fill")
+                        .font(.system(size: 18)).foregroundColor(Theme.accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(file.name).font(.footnote).bold().foregroundColor(Theme.txt).lineLimit(1)
-                        Text(sizeText(file.size)).font(.caption).foregroundColor(Theme.mut)
+                        Text(titleText).font(.footnote).bold().foregroundColor(Theme.txt).lineLimit(1)
+                        Text(sizeText(totalSize)).font(.caption).foregroundColor(Theme.mut)
                     }
                     Spacer(minLength: 0)
                 }
@@ -401,9 +491,18 @@ struct SendSheet: View {
         .onAppear { status.refresh(store.devices) }
     }
 
+    private var titleText: String {
+        if files.count == 1 { return files[0].name }
+        return "\(files.count) ملفات"
+    }
+
+    private var totalSize: Int64 {
+        files.reduce(0) { $0 + $1.size }
+    }
+
     private func row(_ d: Device) -> some View {
         Button {
-            uploader.enqueue(file, d)
+            uploader.enqueue(files, d)
             onCancel()
         } label: {
             HStack(spacing: 12) {

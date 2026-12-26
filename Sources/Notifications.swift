@@ -1,10 +1,40 @@
 import UIKit
 import UserNotifications
 
+// الإشعارات اللي بتظهر والتطبيق مفتوح (banner) بدل ما تتكتب في السجل بس
+final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationPresenter()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                               willPresent notification: UNNotification,
+                               withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound, .list])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                               didReceive response: UNNotificationResponse,
+                               withCompletionHandler completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+}
+
 enum NotificationManager {
     static func setup() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         scheduleExpiryReminders()
+    }
+
+    // رسالة أو ملف وصل من الكمبيوتر
+    static func arrival(title: String, body: String, device: String) {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = .default
+        c.threadIdentifier = "arrival"
+        c.userInfo = ["device": device]
+        let t = UNTimeIntervalNotificationTrigger(timeInterval: 0.6, repeats: false)
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: t))
     }
 
     static func uploadDone(count: Int, device: String) {
@@ -97,8 +127,8 @@ final class UploadMonitor: ObservableObject {
         }
     }
 
-    // الرفع خلص: count نجح، failed فشل
-    func end(count: Int, failed: Int, device: String) {
+    // الرفع خلص: count نجح، failed فشل. more = فيه ملفات لسه في الطابور
+    func end(count: Int, failed: Int, device: String, more: Bool = false) {
         DispatchQueue.main.async {
             self.stopKeepAwake()
             UserDefaults.standard.removeObject(forKey: UploadMonitor.pendingKey)
@@ -106,7 +136,7 @@ final class UploadMonitor: ObservableObject {
                 self.state = .failed(failed)
                 if UIApplication.shared.applicationState == .active {
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
-                } else {
+                } else if !more {
                     NotificationManager.uploadFailed(count: failed, device: device)
                 }
                 return
@@ -115,7 +145,7 @@ final class UploadMonitor: ObservableObject {
             guard count > 0 else { return }
             if UIApplication.shared.applicationState == .active {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } else {
+            } else if !more {
                 NotificationManager.uploadDone(count: count, device: device)
             }
         }

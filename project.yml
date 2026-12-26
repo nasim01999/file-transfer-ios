@@ -11,8 +11,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.filetransfer.app
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -29,14 +29,31 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDocumentTypes:
           - CFBundleTypeName: ملف
-            CFBundleTypeRole: Viewer
-            LSHandlerRank: Alternate
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
             LSItemContentTypes:
               - public.item
               - public.data
               - public.content
               - public.image
               - public.movie
+              - public.audio
+              - public.text
+              - public.pdf
+              - public.zip-archive
+              - public.spreadsheet
+              - public.presentation
+              - public.folder
+          - CFBundleTypeName: كل الملفات
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.item
+        # تحديث في الخلفية: بيخلي التطبيق يسأل الكمبيوتر كل شوية وهو في الخلفية
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.filetransfer.app.refresh
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: عشان التطبيق يوصل لكمبيوترك على نفس الشبكة

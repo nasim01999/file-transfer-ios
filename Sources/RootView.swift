@@ -1,18 +1,19 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum ActiveSheet: Identifiable {
     case scan
     case newDevice(String)
     case rename(Device)
     case editLink(Device)
-    case send(IncomingFile)
+    case send([IncomingFile])
     var id: String {
         switch self {
         case .scan: return "scan"
         case .newDevice(let u): return "new-" + u
         case .rename(let d): return "rename-" + d.id.uuidString
         case .editLink(let d): return "link-" + d.id.uuidString
-        case .send(let f): return "send-" + f.id.uuidString
+        case .send(let f): return "send-" + (f.first?.id.uuidString ?? "0")
         }
     }
 }
@@ -32,8 +33,10 @@ struct RootView: View {
     @State private var lastIncomingAt = Date.distantPast
     @State private var openAfterAlert = false
     @State private var expiry: Date? = nil
+    @State private var dropTargeted = false
     @AppStorage("theme") private var theme = "dark"
     @ObservedObject private var uploader = NativeUploader.shared
+    @ObservedObject private var watcher = ArrivalWatcher.shared
 
     var body: some View {
         ZStack {
@@ -62,6 +65,11 @@ struct RootView: View {
                 .refreshable { status.refresh(store.devices) }
             }
             UploadFailureCard(uploader: uploader)
+            if dropTargeted { dropHint }
+        }
+        .onDrop(of: [UTType.fileURL, UTType.image, UTType.movie, UTType.data], isTargeted: $dropTargeted) { providers in
+            handleDrop(providers)
+            return true
         }
         .sheet(item: $sheet) { s in
             switch s {
@@ -93,7 +101,7 @@ struct RootView: View {
                     .environment(\.layoutDirection, .rightToLeft)
                     .preferredColorScheme(schemeFor(theme))
             case .send(let f):
-                SendSheet(file: f,
+                SendSheet(files: f,
                           onScan: {
                               sheet = nil
                               DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { sheet = .scan }
@@ -124,7 +132,15 @@ struct RootView: View {
             WebScreen(device: d,
                       onClose: { openDevice = nil },
                       onSwitch: { openDevice = $0 },
-                      onEditLink: { editAfterClose = d; openDevice = nil })
+                      onEditLink: { editAfterClose = d; openDevice = nil },
+                      onDropFiles: { files in
+                          guard !files.isEmpty else { return }
+                          openDevice = nil
+                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                              autoDone = true
+                              sheet = .send(files)
+                          }
+                      })
                 .id(d.id)
                 .environmentObject(store)
                 .environmentObject(status)
@@ -140,18 +156,23 @@ struct RootView: View {
             }
         }
         .onReceive(timer) { _ in status.refresh(store.devices) }
-        .onOpenURL { url in handleIncoming(url) }
+        .onOpenURL { url in handleIncoming([url]) }
         .onReceive(NotificationCenter.default.publisher(for: .ftIncoming)) { note in
-            if let u = note.object as? URL { handleIncoming(u) }
+            if let list = note.object as? [URL] { handleIncoming(list) }
+            else if let u = note.object as? URL { handleIncoming([u]) }
         }
         .onChange(of: scenePhase) { p in
             if p == .active { status.refresh(store.devices) }
         }
+        .onChange(of: store.devices) { list in
+            watcher.setDevices(list)
+        }
         .onAppear {
-            if let u = IncomingRouter.takePending() { handleIncoming(u) }
+            if let u = IncomingRouter.takePending() { handleIncoming([u]) }
             NotificationManager.setup()
             expiry = NotificationManager.provisionExpiry()
             status.refresh(store.devices)
+            watcher.start(store.devices)
             // رفع كان شغال والتطبيق اتقفل في النص
             let interrupted = UploadMonitor.takeUnfinishedFlag()
             if interrupted {
@@ -289,7 +310,10 @@ struct RootView: View {
 
     private func card(_ d: Device) -> some View {
         HStack(spacing: 6) {
-            Button { openDevice = d } label: {
+            Button {
+                ArrivalWatcher.shared.clearUnread(d.id)
+                openDevice = d
+            } label: {
                 HStack(spacing: 14) {
                     Image(systemName: store.icon(for: d))
                         .font(.system(size: 24)).foregroundColor(store.color(for: d))
@@ -299,6 +323,7 @@ struct RootView: View {
                         HStack(spacing: 8) {
                             StatusDot(state: status.state[d.id])
                             Text(d.name).font(.system(size: 18, weight: .bold)).foregroundColor(Theme.txt).lineLimit(1)
+                            if let n = watcher.unread[d.id], n > 0 { unreadTag(n) }
                         }
                         Text(hostText(d.url)).font(.footnote).foregroundColor(Theme.mut).lineLimit(1)
                         if let q = quietStatusText(d), !q.isEmpty {
@@ -328,13 +353,16 @@ struct RootView: View {
         .cornerRadius(20)
     }
 
-    // ملف جاي من شير شيت أي تطبيق (Copy to نقل ملفات)
-    private func handleIncoming(_ url: URL) {
-        // نفس الملف بيوصل من onOpenURL ومن الـAppDelegate: بنعمل مرة واحدة بس
-        if url.absoluteString == lastIncoming, Date().timeIntervalSince(lastIncomingAt) < 3 { return }
-        lastIncoming = url.absoluteString
-        lastIncomingAt = Date()
-        guard let f = IncomingInbox.take(url) else {
+    // ملف جاي من شير شيت أو سحب وإفلات (ممكن يكونوا أكتر من ملف)
+    private func handleIncoming(_ urls: [URL]) {
+        var taken: [IncomingFile] = []
+        for url in urls {
+            if url.absoluteString == lastIncoming, Date().timeIntervalSince(lastIncomingAt) < 3 { continue }
+            lastIncoming = url.absoluteString
+            lastIncomingAt = Date()
+            if let f = IncomingInbox.take(url) { taken.append(f) }
+        }
+        guard !taken.isEmpty else {
             alertText = "مش قادر أفتح الملف ده."
             showAlert = true
             return
@@ -344,8 +372,51 @@ struct RootView: View {
         autoDone = true
         openDevice = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            sheet = .send(f)
+            sheet = .send(taken)
         }
+    }
+
+    // MARK: - السحب والإفلات
+
+    private var dropHint: some View {
+        ZStack {
+            Theme.bg.opacity(0.92).ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(systemName: "arrow.down.doc.fill")
+                    .font(.system(size: 46)).foregroundColor(Theme.accent)
+                Text("سيب الملف هنا").font(.title3).bold().foregroundColor(Theme.txt)
+            }
+            .padding(34)
+            .background(Theme.card)
+            .cornerRadius(22)
+            .overlay(RoundedRectangle(cornerRadius: 22)
+                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6])))
+        }
+        .allowsHitTesting(false)
+    }
+
+    // بنسحب الملفات من تطبيق تاني ونفلتها: بناخد نسخة جوه التطبيق على طول
+    // (الرابط اللي بيديه النظام بيبقى صالح لحظتها بس)
+    private func handleDrop(_ providers: [NSItemProvider]) {
+        collectDropFiles(providers) { files in
+            guard !files.isEmpty else {
+                alertText = "مش قادر أفتح الملف ده."
+                showAlert = true
+                return
+            }
+            autoDone = true
+            openDevice = nil
+            sheet = .send(files)
+        }
+    }
+
+    private func unreadTag(_ n: Int) -> some View {
+        Text(n > 99 ? "99+" : "\(n)")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(Color(red: 0.94, green: 0.33, blue: 0.24))
+            .cornerRadius(9)
     }
 
     private func handleCode(_ raw: String) {

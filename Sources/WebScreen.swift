@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import UniformTypeIdentifiers
 
 let uploadHookJS = """
 (function(){
@@ -46,6 +47,7 @@ struct WebScreen: View {
     let onClose: () -> Void
     let onSwitch: (Device) -> Void
     let onEditLink: () -> Void
+    let onDropFiles: ([IncomingFile]) -> Void
     @EnvironmentObject var store: DeviceStore
     @EnvironmentObject var status: StatusChecker
     @Environment(\.scenePhase) private var scenePhase
@@ -92,6 +94,7 @@ struct WebScreen: View {
                             deviceName: device.name,
                             reload: reload,
                             onClose: onClose,
+                            onDropFiles: onDropFiles,
                             onFail: { failed = true; loading = false },
                             onLoaded: { failed = false; loading = false })
                     if loading && !failed {
@@ -109,6 +112,10 @@ struct WebScreen: View {
             case .background: monitor.appMovedToBackground()
             default: break
             }
+        }
+        .onAppear { ArrivalWatcher.shared.openScreen = device.id }
+        .onDisappear {
+            if ArrivalWatcher.shared.openScreen == device.id { ArrivalWatcher.shared.openScreen = nil }
         }
     }
 
@@ -267,6 +274,7 @@ struct WebView: UIViewRepresentable {
     let deviceName: String
     let reload: Int
     let onClose: () -> Void
+    let onDropFiles: ([IncomingFile]) -> Void
     let onFail: () -> Void
     let onLoaded: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -282,6 +290,8 @@ struct WebView: UIViewRepresentable {
         let w = WKWebView(frame: .zero, configuration: cfg)
         w.navigationDelegate = context.coordinator
         w.uiDelegate = context.coordinator
+        // السحب والإفلات جوه الصفحة نفسها (الويب فيو بياكل أي دروب فوقه)
+        w.addInteraction(UIDropInteraction(delegate: context.coordinator))
         w.isOpaque = false
         w.backgroundColor = Theme.bgUI
         w.scrollView.backgroundColor = Theme.bgUI
@@ -305,7 +315,7 @@ struct WebView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, UIDropInteractionDelegate {
         var parent: WebView
         var lastReload: Int
         private var dests: [ObjectIdentifier: URL] = [:]
@@ -316,6 +326,24 @@ struct WebView: UIViewRepresentable {
         }
 
         private var host: String { parent.allowedHost.lowercased() }
+
+        // MARK: - السحب والإفلات على الصفحة
+
+        func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+            session.hasItemsConforming(toTypeIdentifiers: [UTType.fileURL.identifier, UTType.image.identifier, UTType.data.identifier])
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+            UIDropProposal(operation: .copy)
+        }
+
+        func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+            let providers = session.items.map { $0.itemProvider }
+            collectDropFiles(providers) { [weak self] files in
+                guard let self = self else { return }
+                DispatchQueue.main.async { self.parent.onDropFiles(files) }
+            }
+        }
 
         func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let d = message.body as? [String: Any], let t = d["t"] as? String else { return }
@@ -418,6 +446,13 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             parent.onLoaded()
+            // معرّف الموبايل اللي الصفحة بتخزنه: بنحتاجه عشان الإشعارات
+            // تعرف مين بتبعت لمين وهي في الخلفية
+            webView.evaluateJavaScript("(function(){try{return localStorage.getItem('ft_id')||''}catch(e){return ''}})()") { v, _ in
+                guard let s = v as? String, !s.isEmpty else { return }
+                UserDefaults.standard.set(s, forKey: ArrivalWatcher.deviceIdKey)
+                ArrivalWatcher.shared.poke()
+            }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
