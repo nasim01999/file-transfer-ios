@@ -47,24 +47,42 @@ enum IncomingInbox {
         if name.isEmpty || name == "." || name == ".." { name = "ملف" }
         let dest = folder.appendingPathComponent(name)
 
-        // الملف ممكن يكون بره صندوق التطبيق: بنطلب الصلاحية وبعدين ننقله أو ننسخه
+        // الملف ممكن يكون بره صندوق التطبيق: بنطلب الصلاحية وبعدين ننسخه
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        do {
-            if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
-            do {
-                try fm.moveItem(at: url, to: dest)
-            } catch {
-                try fm.copyItem(at: url, to: dest)
+        // الملف ده جاي من تطبيق تاني أو من الملفات: مش كل الطرق بتشتغل مع كل مصدر،
+        // فبنجرب النسخ، وبعده نقرا البايتات ونكتبها بنفسنا.
+        // مش بنعمل نقل أبدًا: مش عايزين ناكل ملف من صندوق تطبيق تاني.
+        if !copyInto(url, dest) {
+            if let data = try? Data(contentsOf: url) {
+                try? data.write(to: dest, options: .atomic)
             }
-        } catch {
-            return nil
         }
+        guard fm.fileExists(atPath: dest.path) else { return nil }
 
         let attrs = try? fm.attributesOfItem(atPath: dest.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         return IncomingFile(url: dest, name: name, size: size)
+    }
+
+    private static func copyInto(_ src: URL, _ dest: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+        do {
+            try fm.copyItem(at: src, to: dest)
+            return true
+        } catch {}
+        // نسخة منسّقة: بتشتغل مع ملفات iCloud ومزوّدي الملفات لما النسخ العادي يفشل
+        var coordError: NSError?
+        var ok = false
+        NSFileCoordinator().coordinate(readingItemAt: src, options: [], error: &coordError) { readURL in
+            do {
+                try fm.copyItem(at: readURL, to: dest)
+                ok = true
+            } catch {}
+        }
+        return ok
     }
 }
 
@@ -92,27 +110,64 @@ func collectDropFiles(_ providers: [NSItemProvider], _ done: @escaping ([Incomin
             }
             group.leave()
         }
-        if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) {
-                    finish(u)
-                } else if let u = item as? URL {
-                    finish(u)
-                } else if let s = item as? String, let u = URL(string: s) {
-                    finish(u)
-                } else {
-                    finish(nil)
-                }
-            }
-        } else {
-            // صور ومقاطع من تطبيقات تانية بتيجي كبيانات مش كملف
-            p.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { url, _ in
-                finish(url)
-            }
-        }
+        takeFromProvider(p, finish)
     }
 
     group.notify(queue: .main) { done(taken) }
+}
+
+// الأول بنطلب من التطبيق التاني نسخة كاملة من الملف (بتشتغل مع أي تطبيق)،
+// ولو مش متاحة بناخد رابط الملف نفسه، ولو ده فشل بناخد البايتات ونكتبها بنفسنا.
+// المهم: بننسخ، مش بنفتح.
+private func takeFromProvider(_ p: NSItemProvider, _ finish: @escaping (URL?) -> Void) {
+    var done = false
+    let once: (URL?) -> Void = { url in
+        if done { return }
+        done = true
+        finish(url)
+    }
+    p.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _ in
+        if let url = url {
+            once(url)
+            return
+        }
+        guard p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else {
+            takeRawData(p, once)
+            return
+        }
+        p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            if let data = item as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) {
+                once(u)
+            } else if let u = item as? URL {
+                once(u)
+            } else if let s = item as? String, let u = URL(string: s) {
+                once(u)
+            } else {
+                takeRawData(p, once)
+            }
+        }
+    }
+}
+
+// آخر حل: مفيش ملف ولا رابط، بس فيه بيانات (صور مثلًا) — بنكتبها في ملف مؤقت
+private func takeRawData(_ p: NSItemProvider, _ once: @escaping (URL?) -> Void) {
+    p.loadItem(forTypeIdentifier: UTType.data.identifier, options: nil) { item, _ in
+        guard let data = item as? Data, !data.isEmpty else {
+            once(nil)
+            return
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var name = p.suggestedName ?? "file"
+        if name.isEmpty || name == "." || name == ".." { name = "file" }
+        let dest = dir.appendingPathComponent(name)
+        do {
+            try data.write(to: dest, options: .atomic)
+            once(dest)
+        } catch {
+            once(nil)
+        }
+    }
 }
 
 // iOS بتسلّم الملف في مكانين (onOpenURL والـAppDelegate)، فبنمرّره من مكان واحد

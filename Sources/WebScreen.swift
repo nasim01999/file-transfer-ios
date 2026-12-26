@@ -369,6 +369,13 @@ struct WebView: UIViewRepresentable {
             }
             let main = navigationAction.targetFrame?.isMainFrame ?? true
 
+            // ملف بيتسحب أو بيتفتح على التطبيق: بنرفعه، مش بنعرضه
+            if u.isFileURL {
+                decisionHandler(.cancel)
+                IncomingRouter.dispatch(u)
+                return
+            }
+
             // زرار «الأجهزة» جوه صفحة الموبايل بيرجّع لقايمة التطبيق
             if main, u.path == "/hub" {
                 decisionHandler(.cancel)

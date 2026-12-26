@@ -162,7 +162,10 @@ struct RootView: View {
             else if let u = note.object as? URL { handleIncoming([u]) }
         }
         .onChange(of: scenePhase) { p in
-            if p == .active { status.refresh(store.devices) }
+            if p == .active {
+                status.refresh(store.devices)
+                watcher.appBecameActive()
+            }
         }
         .onChange(of: store.devices) { list in
             watcher.setDevices(list)
@@ -363,7 +366,7 @@ struct RootView: View {
             if let f = IncomingInbox.take(url) { taken.append(f) }
         }
         guard !taken.isEmpty else {
-            alertText = "مش قادر أفتح الملف ده."
+            alertText = "مش قادر أستلم الملف ده. جرّب تبعته من صفحة الجهاز."
             showAlert = true
             return
         }
@@ -400,7 +403,7 @@ struct RootView: View {
     private func handleDrop(_ providers: [NSItemProvider]) {
         collectDropFiles(providers) { files in
             guard !files.isEmpty else {
-                alertText = "مش قادر أفتح الملف ده."
+                alertText = "مش قادر أستلم الملف ده. جرّب تبعته من صفحة الجهاز."
                 showAlert = true
                 return
             }

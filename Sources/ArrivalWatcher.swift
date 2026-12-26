@@ -33,7 +33,8 @@ final class ArrivalWatcher: ObservableObject {
 
     private let storeKey = "arrival_watch_v1"
     private var cursors: [String: Cursor] = [:]
-    private var inFlight: Set<String> = []
+    // وقت بداية آخر سؤال لكل جهاز: بيمنع التكرار وبيمنع إن طلب متعلّق يعلّق الجهاز للأبد
+    private var pollStarted: [String: Date] = [:]
     private var devices: [Device] = []
     private var timer: Timer?
     private var bg: UIBackgroundTaskIdentifier = .invalid
@@ -41,6 +42,8 @@ final class ArrivalWatcher: ObservableObject {
 
     // الشاشة المفتوحة دلوقتي: منعملش إشعار لها وهي قدامه، الصفحة نفسها بتنبهه
     var openScreen: UUID?
+    // لسه راجع من الخلفية: بنورّي اللي وصل وهو بعيد حتى لو الصفحة مفتوحة
+    private var justResumed = false
 
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
@@ -104,8 +107,20 @@ final class ArrivalWatcher: ObservableObject {
     }
 
     func willEnterForeground() {
+        appBecameActive()
+    }
+
+    // رجع للتطبيق: بنسأل على طول، فأي حاجة وصلت وهو متوقف تبان دلوقتي
+    // بالعداد، مش بعد أول دورة
+    func appBecameActive() {
         endBG()
+        pollStarted.removeAll()
+        backoffUntil.removeAll()
+        justResumed = true
         tick()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            self?.justResumed = false
+        }
     }
 
     private func endBG() {
@@ -145,7 +160,7 @@ final class ArrivalWatcher: ObservableObject {
 
     private func poll(_ d: Device) {
         let key = d.id.uuidString
-        if inFlight.contains(key) { return }
+        if let t = pollStarted[key], Date().timeIntervalSince(t) < 15 { return }
         if let until = backoffUntil[key], until > Date() { return }
         guard let base = baseString(d), let token = token(d) else { return }
         guard var comps = URLComponents(string: base + "/api/state") else { return }
@@ -167,7 +182,7 @@ final class ArrivalWatcher: ObservableObject {
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        inFlight.insert(key)
+        pollStarted[key] = Date()
         session.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self = self else { return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -210,7 +225,7 @@ final class ArrivalWatcher: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self.inFlight.remove(key)
+                self.pollStarted[key] = nil
                 if ok {
                     self.backoffUntil[key] = nil
                     self.cursors[key] = next
@@ -226,7 +241,7 @@ final class ArrivalWatcher: ObservableObject {
     private func deliver(_ d: Device, msgs: [String], files: [String]) {
         guard !msgs.isEmpty || !files.isEmpty else { return }
         // قدامه على الشاشة: الصفحة نفسها بتعمل تنبيه، فمفيش داعي لإشعار فوقها
-        if UIApplication.shared.applicationState == .active, openScreen == d.id { return }
+        if UIApplication.shared.applicationState == .active, openScreen == d.id, !justResumed { return }
 
         if !msgs.isEmpty {
             let body = msgs.count == 1
