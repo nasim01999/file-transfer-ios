@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import UIKit
 import UserNotifications
 import BackgroundTasks
@@ -119,7 +120,7 @@ final class ArrivalWatcher: ObservableObject {
     func registerBackgroundTask() {
         guard let ids = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
               ids.contains(ArrivalWatcher.bgTaskId) else { return }
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: ArrivalWatcher.bgTaskId, using: nil) { [weak self] task in
+        _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: ArrivalWatcher.bgTaskId, using: nil) { [weak self] task in
             self?.handleRefresh(task)
         }
     }

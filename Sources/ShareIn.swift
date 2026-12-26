@@ -161,7 +161,8 @@ enum IncomingRouter {
 }
 
 final class IncomingAppDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any] = [:]) -> Bool {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         ArrivalWatcher.shared.registerBackgroundTask()
         return true
     }
